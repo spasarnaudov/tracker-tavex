@@ -165,6 +165,15 @@ docker exec -i postgresql psql "$DATABASE_URL" --set ON_ERROR_STOP=1 < database/
 `portfolio_asset_purchases`, used to attach a receipt photo to a purchase
 lot (see [Uploaded Receipt Photos](#uploaded-receipt-photos) below).
 
+```bash
+docker exec -i postgresql psql "$DATABASE_URL" --set ON_ERROR_STOP=1 < database/postgresql/migrations/003_add_asset_prices_date_index.sql
+```
+
+`003_add_asset_prices_date_index.sql` adds an index on `asset_prices.price_date`
+so the latest price date across all assets is an index lookup, not a full scan.
+It is built `CONCURRENTLY`, so the app and the hourly import keep working while
+it runs.
+
 ## Uploaded Receipt Photos
 
 Receipt photos attached to purchase lots are stored on disk under
