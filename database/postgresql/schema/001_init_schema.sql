@@ -28,6 +28,9 @@ CREATE TABLE asset_prices (
         UNIQUE (asset_id, price_date)
 );
 
+CREATE INDEX idx_asset_prices_price_date
+    ON asset_prices (price_date);
+
 CREATE TABLE users (
     id SERIAL PRIMARY KEY,
     username VARCHAR(100) NOT NULL UNIQUE,

@@ -958,9 +958,10 @@ def charts():
             "has_prices": bool(prices),
         })
 
-    save_chart_filters({
-        "charts": chart_configs,
-    })
+    if saved_filters.get("charts") != chart_configs:
+        save_chart_filters({
+            "charts": chart_configs,
+        })
 
     template_name = (
         "_charts_content.html"

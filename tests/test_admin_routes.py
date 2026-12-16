@@ -70,7 +70,26 @@ class AdminRouteTests(unittest.TestCase):
         self.assertIn(b">Charts<", response.data)
         self.assertIn(b"Add a chart", response.data)
         self.assertIn(b">Portfolio<", response.data)
-        save_filters.assert_called_once()
+        save_filters.assert_not_called()
+
+    def test_charts_save_filters_only_when_they_change(self):
+        assets = [{"id": 1, "symbol": "TAVEX-001", "name": "Gold"}]
+
+        with patch.object(application, "get_chart_assets", return_value=assets), \
+                patch.object(application, "load_chart_filters", return_value={"charts": []}), \
+                patch.object(application, "get_latest_price_date", return_value=None), \
+                patch.object(application, "get_asset_prices", return_value=[]), \
+                patch.object(application, "save_chart_filters") as save_filters:
+            response = self._get_as("/charts?add_chart=1", "user")
+
+        self.assertEqual(response.status_code, 200)
+        save_filters.assert_called_once_with({"charts": [{
+            "asset_id": 1,
+            "range": application.DEFAULT_CHART_RANGE,
+            "interval": application.DEFAULT_CHART_INTERVAL,
+            "start_date": None,
+            "end_date": None,
+        }]})
 
     def test_chart_filter_ajax_returns_custom_date_controls_and_filtered_data(self):
         asset = {"id": 7, "symbol": "GOLD", "name": "Gold"}

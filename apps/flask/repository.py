@@ -563,179 +563,143 @@ def snapshot_portfolio_manual_item_prices(price_date):
 
 
 def get_portfolio_history(user_id, start_date=None, end_date=None, interval="hourly"):
+    if interval == "recorded":
+        group_expression = "price_date"
+    elif interval == "daily":
+        group_expression = "DATE_TRUNC('day', price_date)::date"
+    elif interval == "weekly":
+        group_expression = "DATE_TRUNC('week', price_date)::date"
+    else:
+        group_expression = "DATE_TRUNC('hour', price_date)"
+
+    # Kept linear in the number of points: purchases are summed with one JOIN,
+    # and the last known value is carried forward with window functions
+    # instead of a lookup per point.
+    query = """
+        WITH asset_period_avg_prices AS (
+            SELECT
+                {group_expression} AS price_date,
+                asset_prices.asset_id,
+                AVG(asset_prices.price) AS price
+            FROM portfolio_holdings
+            JOIN asset_prices
+                ON asset_prices.asset_id = portfolio_holdings.asset_id
+            WHERE portfolio_holdings.user_id = %(user_id)s
+                AND portfolio_holdings.include_in_chart = TRUE
+                AND (%(end)s::timestamp IS NULL OR asset_prices.price_date <= %(end)s::timestamp)
+            GROUP BY {group_expression}, asset_prices.asset_id
+        ),
+        asset_period_prices AS (
+            SELECT
+                prices.price_date,
+                prices.price,
+                SUM(purchases.quantity) AS quantity,
+                SUM(purchases.quantity * purchases.purchase_price) AS cost_basis
+            FROM asset_period_avg_prices AS prices
+            JOIN portfolio_asset_purchases AS purchases
+                ON purchases.user_id = %(user_id)s
+                AND purchases.asset_id = prices.asset_id
+                AND purchases.purchase_date <= prices.price_date
+            GROUP BY prices.price_date, prices.asset_id, prices.price
+            HAVING SUM(purchases.quantity) > 0
+        ),
+        tavex_history AS (
+            SELECT price_date, SUM(quantity * price) AS value, SUM(cost_basis) AS cost_basis
+            FROM asset_period_prices
+            GROUP BY price_date
+        ),
+        manual_period_prices AS (
+            SELECT
+                {group_expression} AS price_date,
+                items.id AS manual_item_id,
+                items.quantity,
+                AVG(item_prices.price) AS price
+            FROM portfolio_manual_items AS items
+            JOIN portfolio_manual_item_prices AS item_prices
+                ON item_prices.manual_item_id = items.id
+            WHERE items.quantity > 0
+                AND items.user_id = %(user_id)s
+                AND items.include_in_chart = TRUE
+                AND items.price_asset_id IS NULL
+                AND (%(end)s::timestamp IS NULL OR item_prices.price_date <= %(end)s::timestamp)
+            GROUP BY {group_expression}, items.id, items.quantity
+
+            UNION ALL
+
+            SELECT
+                {linked_group_expression} AS price_date,
+                items.id AS manual_item_id,
+                items.quantity,
+                AVG(asset_prices.price) AS price
+            FROM portfolio_manual_items AS items
+            JOIN asset_prices
+                ON asset_prices.asset_id = items.price_asset_id
+            WHERE items.quantity > 0
+                AND items.user_id = %(user_id)s
+                AND items.include_in_chart = TRUE
+                AND items.price_asset_id IS NOT NULL
+                AND (%(end)s::timestamp IS NULL OR asset_prices.price_date <= %(end)s::timestamp)
+            GROUP BY {linked_group_expression}, items.id, items.quantity
+        ),
+        manual_history AS (
+            SELECT price_date, SUM(quantity * price) AS value
+            FROM manual_period_prices
+            GROUP BY price_date
+        ),
+        combined AS (
+            SELECT
+                dates.price_date,
+                tavex_history.value AS tavex_value,
+                tavex_history.cost_basis AS tavex_cost_basis,
+                manual_history.value AS manual_value
+            FROM (
+                SELECT price_date FROM tavex_history
+                UNION
+                SELECT price_date FROM manual_history
+            ) AS dates
+            LEFT JOIN tavex_history ON tavex_history.price_date = dates.price_date
+            LEFT JOIN manual_history ON manual_history.price_date = dates.price_date
+        ),
+        -- Carry the last known value forward: each non-NULL value starts a new group.
+        grouped AS (
+            SELECT
+                *,
+                COUNT(tavex_value) OVER (ORDER BY price_date) AS tavex_group,
+                COUNT(manual_value) OVER (ORDER BY price_date) AS manual_group
+            FROM combined
+        ),
+        portfolio_totals AS (
+            SELECT
+                price_date,
+                COALESCE(MAX(tavex_value) OVER (PARTITION BY tavex_group), 0) AS tavex_value,
+                COALESCE(MAX(tavex_cost_basis) OVER (PARTITION BY tavex_group), 0) AS tavex_cost_basis,
+                COALESCE(MAX(manual_value) OVER (PARTITION BY manual_group), 0) AS manual_value
+            FROM grouped
+        )
+        SELECT
+            price_date,
+            ROUND(tavex_value + manual_value, 2) AS value,
+            ROUND(tavex_value - tavex_cost_basis, 2) AS profit,
+            CASE
+                WHEN tavex_cost_basis > 0 THEN
+                    ROUND((tavex_value - tavex_cost_basis) / tavex_cost_basis * 100, 2)
+                ELSE NULL
+            END AS profit_percent
+        FROM portfolio_totals
+        WHERE (%(start)s::timestamp IS NULL OR price_date >= %(start)s::timestamp)
+            AND (%(end)s::timestamp IS NULL OR price_date <= %(end)s::timestamp)
+        ORDER BY price_date;
+    """.format(
+        group_expression=group_expression,
+        linked_group_expression=group_expression.replace(
+            "price_date",
+            "asset_prices.price_date",
+        ),
+    )
+
     with get_connection() as conn:
         with conn.cursor(row_factory=dict_row) as cur:
-            if interval == "recorded":
-                group_expression = "price_date"
-            elif interval == "daily":
-                group_expression = "DATE_TRUNC('day', price_date)::date"
-            elif interval == "weekly":
-                group_expression = "DATE_TRUNC('week', price_date)::date"
-            else:
-                group_expression = "DATE_TRUNC('hour', price_date)"
-
-            cur.execute("""
-                WITH asset_period_avg_prices AS (
-                    SELECT
-                        {group_expression} AS price_date,
-                        asset_prices.asset_id,
-                        AVG(asset_prices.price) AS price
-                    FROM portfolio_holdings
-                    JOIN asset_prices
-                        ON asset_prices.asset_id = portfolio_holdings.asset_id
-                    WHERE portfolio_holdings.user_id = %s
-                        AND portfolio_holdings.include_in_chart = TRUE
-                        AND (%s::timestamp IS NULL OR asset_prices.price_date <= %s::timestamp)
-                    GROUP BY {group_expression}, asset_prices.asset_id
-                ),
-                asset_period_prices AS (
-                    SELECT
-                        asset_period_avg_prices.price_date,
-                        asset_period_avg_prices.asset_id,
-                        asset_period_avg_prices.price,
-                        (
-                            SELECT COALESCE(SUM(purchases.quantity), 0)
-                            FROM portfolio_asset_purchases AS purchases
-                            WHERE purchases.user_id = %s
-                                AND purchases.asset_id = asset_period_avg_prices.asset_id
-                                AND purchases.purchase_date <= asset_period_avg_prices.price_date
-                        ) AS quantity,
-                        (
-                            SELECT COALESCE(SUM(purchases.quantity * purchases.purchase_price), 0)
-                            FROM portfolio_asset_purchases AS purchases
-                            WHERE purchases.user_id = %s
-                                AND purchases.asset_id = asset_period_avg_prices.asset_id
-                                AND purchases.purchase_date <= asset_period_avg_prices.price_date
-                        ) AS cost_basis
-                    FROM asset_period_avg_prices
-                ),
-                tavex_history AS (
-                    SELECT
-                        price_date,
-                        SUM(quantity * price) AS value,
-                        SUM(cost_basis) AS cost_basis
-                    FROM asset_period_prices
-                    WHERE quantity > 0
-                    GROUP BY price_date
-                ),
-                manual_period_prices AS (
-                    SELECT *
-                    FROM (
-                        SELECT
-                            {group_expression} AS price_date,
-                            portfolio_manual_items.id AS manual_item_id,
-                            portfolio_manual_items.quantity,
-                            AVG(portfolio_manual_item_prices.price) AS price
-                        FROM portfolio_manual_items
-                        JOIN portfolio_manual_item_prices
-                            ON portfolio_manual_item_prices.manual_item_id = portfolio_manual_items.id
-                        WHERE portfolio_manual_items.quantity > 0
-                            AND portfolio_manual_items.user_id = %s
-                            AND portfolio_manual_items.include_in_chart = TRUE
-                            AND portfolio_manual_items.price_asset_id IS NULL
-                            AND (%s::timestamp IS NULL OR portfolio_manual_item_prices.price_date <= %s::timestamp)
-                        GROUP BY
-                            {group_expression},
-                            portfolio_manual_items.id,
-                            portfolio_manual_items.quantity
-
-                        UNION ALL
-
-                        SELECT
-                            {linked_group_expression} AS price_date,
-                            portfolio_manual_items.id AS manual_item_id,
-                            portfolio_manual_items.quantity,
-                            AVG(asset_prices.price) AS price
-                        FROM portfolio_manual_items
-                        JOIN asset_prices
-                            ON asset_prices.asset_id = portfolio_manual_items.price_asset_id
-                        WHERE portfolio_manual_items.quantity > 0
-                            AND portfolio_manual_items.user_id = %s
-                            AND portfolio_manual_items.include_in_chart = TRUE
-                            AND portfolio_manual_items.price_asset_id IS NOT NULL
-                            AND (%s::timestamp IS NULL OR asset_prices.price_date <= %s::timestamp)
-                        GROUP BY
-                            {linked_group_expression},
-                            portfolio_manual_items.id,
-                            portfolio_manual_items.quantity
-                    ) AS prices
-                ),
-                manual_history AS (
-                    SELECT
-                        price_date,
-                        SUM(quantity * price) AS value
-                    FROM manual_period_prices
-                    GROUP BY price_date
-                ),
-                portfolio_dates AS (
-                    SELECT price_date
-                    FROM tavex_history
-                    UNION
-                    SELECT price_date
-                    FROM manual_history
-                ),
-                portfolio_totals AS (
-                    SELECT
-                        portfolio_dates.price_date,
-                        COALESCE((
-                            SELECT history.value
-                            FROM tavex_history AS history
-                            WHERE history.price_date <= portfolio_dates.price_date
-                            ORDER BY history.price_date DESC
-                            LIMIT 1
-                        ), 0) AS tavex_value,
-                        COALESCE((
-                            SELECT history.cost_basis
-                            FROM tavex_history AS history
-                            WHERE history.price_date <= portfolio_dates.price_date
-                            ORDER BY history.price_date DESC
-                            LIMIT 1
-                        ), 0) AS tavex_cost_basis,
-                        COALESCE((
-                            SELECT history.value
-                            FROM manual_history AS history
-                            WHERE history.price_date <= portfolio_dates.price_date
-                            ORDER BY history.price_date DESC
-                            LIMIT 1
-                        ), 0) AS manual_value
-                    FROM portfolio_dates
-                )
-                SELECT
-                    price_date,
-                    ROUND(tavex_value + manual_value, 2) AS value,
-                    ROUND(tavex_value - tavex_cost_basis, 2) AS profit,
-                    CASE
-                        WHEN tavex_cost_basis > 0 THEN
-                            ROUND((tavex_value - tavex_cost_basis) / tavex_cost_basis * 100, 2)
-                        ELSE NULL
-                    END AS profit_percent
-                FROM portfolio_totals
-                WHERE (%s::timestamp IS NULL OR price_date >= %s::timestamp)
-                    AND (%s::timestamp IS NULL OR price_date <= %s::timestamp)
-                ORDER BY price_date;
-            """.format(
-                group_expression=group_expression,
-                linked_group_expression=group_expression.replace(
-                    "price_date",
-                    "asset_prices.price_date",
-                ),
-            ), (
-                user_id,
-                end_date,
-                end_date,
-                user_id,
-                user_id,
-                user_id,
-                end_date,
-                end_date,
-                user_id,
-                end_date,
-                end_date,
-                start_date,
-                start_date,
-                end_date,
-                end_date,
-            ))
+            cur.execute(query, {"user_id": user_id, "start": start_date, "end": end_date})
             return cur.fetchall()
 
 

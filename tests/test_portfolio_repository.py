@@ -130,30 +130,13 @@ class PortfolioRepositoryTests(unittest.TestCase):
             )
 
         query, parameters = cursor.execute.call_args.args
-        self.assertEqual(
-            query.count("history.price_date <= portfolio_dates.price_date"),
-            3,
-        )
-        self.assertEqual(query.count("ORDER BY history.price_date DESC"), 3)
+        self.assertIn("COUNT(tavex_value) OVER (ORDER BY price_date)", query)
+        self.assertIn("COUNT(manual_value) OVER (ORDER BY price_date)", query)
+        self.assertIn("MAX(tavex_value) OVER (PARTITION BY tavex_group)", query)
+        self.assertIn("MAX(manual_value) OVER (PARTITION BY manual_group)", query)
         self.assertNotIn("COALESCE(tavex_history.value, 0)", query)
         self.assertNotIn("COALESCE(manual_history.value, 0)", query)
-        self.assertEqual(parameters, (
-            7,
-            end_date,
-            end_date,
-            7,
-            7,
-            7,
-            end_date,
-            end_date,
-            7,
-            end_date,
-            end_date,
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-        ))
+        self.assertEqual(parameters, {"user_id": 7, "start": start_date, "end": end_date})
 
     def test_all_database_assets_are_available_in_user_chart_products(self):
         connection, cursor = self._connection_and_cursor()
