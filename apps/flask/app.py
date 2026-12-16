@@ -50,46 +50,49 @@ from repository import (
     update_user_session,
 )
 from log_reader import LOG_MAX_LINES, get_log_files
-from api import api
 
 app = Flask(__name__)
 app.secret_key = SECRET_KEY
 app.config["SESSION_COOKIE_NAME"] = SESSION_COOKIE_NAME
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 app.logger.setLevel(LOG_LEVEL)
-app.register_blueprint(api)
-
-
-@app.errorhandler(404)
-def api_not_found(error):
-    if request.path.startswith("/api/"):
-        return jsonify({
-            "error": {"code": "not_found", "message": "API endpoint not found."},
-        }), 404
-    return error
-
-
-@app.errorhandler(405)
-def api_method_not_allowed(error):
-    if request.path.startswith("/api/"):
-        return jsonify({
-            "error": {
-                "code": "method_not_allowed",
-                "message": "HTTP method not allowed.",
-            },
-        }), 405
-    return error
 
 SESSION_TIMEOUT = timedelta(minutes=SESSION_TIMEOUT_MINUTES)
 app.permanent_session_lifetime = SESSION_TIMEOUT
 
+MIN_PASSWORD_LENGTH = 8
+
+PORTFOLIO_RANGES = [
+    ("1d", "1 Day"),
+    ("1w", "1 Week"),
+    ("1m", "1 Month"),
+    ("ytd", "YTD"),
+    ("1y", "1 Year"),
+    ("all", "All"),
+]
+CHART_RANGES = [*PORTFOLIO_RANGES, ("custom", "Custom")]
+PORTFOLIO_INTERVALS = [
+    ("hourly", "Hourly"),
+    ("daily", "Daily"),
+    ("weekly", "Weekly"),
+]
+CHART_INTERVALS = [
+    ("recorded", "Each record"),
+    ("hourly", "Hourly Avg"),
+    ("daily", "Daily Avg"),
+    ("weekly", "Weekly Avg"),
+    ("monthly", "Monthly Avg"),
+]
+DATE_RANGE_DAYS = {"1d": 1, "1w": 7, "1m": 30, "1y": 365}
+
 DEFAULT_CHART_RANGE = "1d"
 DEFAULT_CHART_INTERVAL = "recorded"
-VALID_CHART_RANGES = {"1d", "1w", "1m", "ytd", "1y", "all", "custom"}
-VALID_CHART_INTERVALS = {"recorded", "hourly", "daily", "weekly", "monthly"}
+VALID_CHART_RANGES = {value for value, _ in CHART_RANGES}
+VALID_CHART_INTERVALS = {value for value, _ in CHART_INTERVALS}
 DEFAULT_PORTFOLIO_RANGE = "1d"
-VALID_PORTFOLIO_RANGES = {"1d", "1w", "1m", "ytd", "1y", "all"}
-VALID_PORTFOLIO_INTERVALS = {"hourly", "daily", "weekly"}
+DEFAULT_PORTFOLIO_INTERVAL = "hourly"
+VALID_PORTFOLIO_RANGES = {value for value, _ in PORTFOLIO_RANGES}
+VALID_PORTFOLIO_INTERVALS = {value for value, _ in PORTFOLIO_INTERVALS}
 PUBLIC_ENDPOINTS = {"login", "register", "static"}
 ADMIN_ENDPOINTS = {"logs"}
 USER_MANAGEMENT_ENDPOINTS = {"users"}
@@ -138,34 +141,24 @@ def normalize_next_url(next_url):
         url_for("session_activity"),
         url_for("session_status"),
     }
-    parsed_url = urlsplit(next_url)
 
-    if parsed_url.path in internal_paths:
+    if urlsplit(next_url).path in internal_paths:
         return url_for("home")
 
-    query_items = [
-        (query_name, query_value)
-        for query_name, query_value in parse_qsl(parsed_url.query, keep_blank_values=True)
-        if query_name != "password_dialog"
-    ]
-
-    return urlunsplit((
-        parsed_url.scheme,
-        parsed_url.netloc,
-        parsed_url.path,
-        urlencode(query_items),
-        parsed_url.fragment,
-    ))
+    return set_query_parameter(next_url, "password_dialog", None)
 
 
-def add_query_parameter(next_url, name, value):
-    parsed_url = urlsplit(next_url)
+def set_query_parameter(url, name, value):
+    """Replace the query parameter `name` with `value`, or drop it when `value` is None."""
+    parsed_url = urlsplit(url)
     query_items = [
         (query_name, query_value)
         for query_name, query_value in parse_qsl(parsed_url.query, keep_blank_values=True)
         if query_name != name
     ]
-    query_items.append((name, value))
+
+    if value is not None:
+        query_items.append((name, value))
 
     return urlunsplit((
         parsed_url.scheme,
@@ -218,9 +211,6 @@ def clear_current_session():
 @app.before_request
 def require_login():
     g.current_user = None
-
-    if request.blueprint == "api":
-        return None
 
     if request.endpoint in PUBLIC_ENDPOINTS:
         return None
@@ -426,48 +416,21 @@ def get_requested_chart_configs(saved_filters, valid_asset_ids):
     return chart_configs
 
 
-def get_chart_date_range(selected_range, latest_price_date, custom_start_date, custom_end_date):
+def get_date_range(selected_range, latest_price_date, custom_start_date=None, custom_end_date=None):
     if selected_range == "custom":
         return custom_start_date, custom_end_date
 
+    if selected_range == "all":
+        return None, None
+
     start_date = None
-    end_date = latest_price_date
 
-    if selected_range == "1d" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=1)
-    elif selected_range == "1w" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=7)
-    elif selected_range == "1m" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=30)
-    elif selected_range == "ytd" and latest_price_date:
+    if latest_price_date and selected_range in DATE_RANGE_DAYS:
+        start_date = latest_price_date - timedelta(days=DATE_RANGE_DAYS[selected_range])
+    elif latest_price_date and selected_range == "ytd":
         start_date = latest_price_date.replace(month=1, day=1)
-    elif selected_range == "1y" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=365)
-    elif selected_range == "all":
-        end_date = None
 
-    return start_date, end_date
-
-
-def get_portfolio_date_range(selected_range, latest_price_date):
-    start_date = None
-    end_date = latest_price_date
-
-    if selected_range == "1d" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=1)
-    elif selected_range == "1w" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=7)
-    elif selected_range == "1m" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=30)
-    elif selected_range == "ytd" and latest_price_date:
-        start_date = latest_price_date.replace(month=1, day=1)
-    elif selected_range == "1y" and latest_price_date:
-        start_date = latest_price_date - timedelta(days=365)
-    elif selected_range == "all":
-        start_date = None
-        end_date = None
-
-    return start_date, end_date
+    return start_date, latest_price_date
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -551,8 +514,8 @@ def register():
 
         if len(username) < 3:
             error = "Username must be at least 3 characters."
-        elif len(password) < 8:
-            error = "Password must be at least 8 characters."
+        elif len(password) < MIN_PASSWORD_LENGTH:
+            error = f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
         elif password != confirm_password:
             error = "Passwords do not match."
         else:
@@ -611,20 +574,19 @@ def change_password():
 
     if not user or not check_password_hash(user["password_hash"], current_password):
         error = "Current password is not correct."
-    elif len(new_password) < 4:
-        error = "New password must be at least 4 characters."
+    elif len(new_password) < MIN_PASSWORD_LENGTH:
+        error = f"New password must be at least {MIN_PASSWORD_LENGTH} characters."
     elif new_password != confirm_password:
         error = "New passwords do not match."
     else:
         update_user_password(session["user_id"], generate_password_hash(new_password))
         flash("Password changed successfully.", "password_success")
-        return redirect(add_query_parameter(next_url, "password_dialog", "1"))
+        return redirect(set_query_parameter(next_url, "password_dialog", "1"))
 
     flash(error, "password_error")
-    return redirect(add_query_parameter(next_url, "password_dialog", "1"))
+    return redirect(set_query_parameter(next_url, "password_dialog", "1"))
 
 
-@app.route("/users")
 @app.route("/admin/users")
 def users():
     return render_template(
@@ -656,9 +618,9 @@ def get_portfolio_chart_data(user_id, portfolio_range, portfolio_interval):
         portfolio_range = DEFAULT_PORTFOLIO_RANGE
 
     if portfolio_interval not in VALID_PORTFOLIO_INTERVALS:
-        portfolio_interval = "hourly"
+        portfolio_interval = DEFAULT_PORTFOLIO_INTERVAL
 
-    portfolio_start_date, portfolio_end_date = get_portfolio_date_range(
+    portfolio_start_date, portfolio_end_date = get_date_range(
         portfolio_range,
         get_latest_price_date(),
     )
@@ -693,6 +655,13 @@ def get_portfolio_chart_data(user_id, portfolio_range, portfolio_interval):
             portfolio_interval,
         ),
     }
+
+
+def parse_price_asset_id(raw_value, valid_asset_ids):
+    if not raw_value.isdigit() or int(raw_value) not in valid_asset_ids:
+        return None
+
+    return int(raw_value)
 
 
 @app.route("/portfolio", methods=["GET", "POST"])
@@ -737,16 +706,11 @@ def portfolio():
             except (IndexError, ValueError):
                 continue
 
-            raw_price_asset_id = (
+            price_asset_id = parse_price_asset_id(
                 manual_item_price_asset_ids[index]
                 if index < len(manual_item_price_asset_ids)
-                else ""
-            )
-            price_asset_id = (
-                int(raw_price_asset_id)
-                if raw_price_asset_id.isdigit()
-                and int(raw_price_asset_id) in valid_gold_buyback_asset_ids
-                else None
+                else "",
+                valid_gold_buyback_asset_ids,
             )
 
             manual_items.append({
@@ -772,12 +736,9 @@ def portfolio():
                 new_manual_item_quantity = 0
                 new_manual_item_unit_price = 0
 
-            raw_new_price_asset_id = request.form.get("new_manual_item_price_asset_id", "")
-            new_price_asset_id = (
-                int(raw_new_price_asset_id)
-                if raw_new_price_asset_id.isdigit()
-                and int(raw_new_price_asset_id) in valid_gold_buyback_asset_ids
-                else None
+            new_price_asset_id = parse_price_asset_id(
+                request.form.get("new_manual_item_price_asset_id", ""),
+                valid_gold_buyback_asset_ids,
             )
 
             manual_items.append({
@@ -800,7 +761,7 @@ def portfolio():
             return jsonify(get_portfolio_chart_data(
                 user_id,
                 request.args.get("portfolio_range", DEFAULT_PORTFOLIO_RANGE),
-                request.args.get("portfolio_interval", "hourly"),
+                request.args.get("portfolio_interval", DEFAULT_PORTFOLIO_INTERVAL),
             ))
 
         return redirect(url_for("portfolio"))
@@ -810,7 +771,7 @@ def portfolio():
     chart_data = get_portfolio_chart_data(
         user_id,
         request.args.get("portfolio_range", DEFAULT_PORTFOLIO_RANGE),
-        request.args.get("portfolio_interval", "hourly"),
+        request.args.get("portfolio_interval", DEFAULT_PORTFOLIO_INTERVAL),
     )
     portfolio_range = chart_data["portfolio_range"]
     portfolio_interval = chart_data["portfolio_interval"]
@@ -821,19 +782,8 @@ def portfolio():
         gold_buyback_assets=gold_buyback_assets,
         portfolio_range=portfolio_range,
         portfolio_interval=portfolio_interval,
-        portfolio_ranges=[
-            ("1d", "1 Day"),
-            ("1w", "1 Week"),
-            ("1m", "1 Month"),
-            ("ytd", "YTD"),
-            ("1y", "1 Year"),
-            ("all", "All"),
-        ],
-        portfolio_intervals=[
-            ("hourly", "Hourly"),
-            ("daily", "Daily"),
-            ("weekly", "Weekly"),
-        ],
+        portfolio_ranges=PORTFOLIO_RANGES,
+        portfolio_intervals=PORTFOLIO_INTERVALS,
         chart_labels=chart_data["chart_labels"],
         chart_values=chart_data["chart_values"],
         chart_profits=chart_data["chart_profits"],
@@ -854,6 +804,22 @@ def parse_purchase_date(value):
     return parsed.isoformat()
 
 
+def parse_purchase_form(form):
+    """Return (quantity, purchase_price, purchase_date), or None when the form is invalid."""
+    try:
+        quantity = float(form.get("quantity") or 0)
+        purchase_price = float(form.get("purchase_price") or -1)
+    except ValueError:
+        return None
+
+    purchase_date = parse_purchase_date(form.get("purchase_date"))
+
+    if quantity > 0 and quantity.is_integer() and purchase_price >= 0 and purchase_date:
+        return quantity, purchase_price, purchase_date
+
+    return None
+
+
 @app.route("/portfolio/holdings/<int:asset_id>", methods=["GET", "POST"])
 def portfolio_purchases(asset_id):
     user_id = session["user_id"]
@@ -866,16 +832,10 @@ def portfolio_purchases(asset_id):
         return redirect(url_for("portfolio"))
 
     if request.method == "POST":
-        try:
-            quantity = float(request.form.get("quantity") or 0)
-            purchase_price = float(request.form.get("purchase_price") or -1)
-        except ValueError:
-            quantity, purchase_price = 0, -1
+        purchase_fields = parse_purchase_form(request.form)
 
-        purchase_date = parse_purchase_date(request.form.get("purchase_date"))
-
-        if quantity > 0 and quantity.is_integer() and purchase_price >= 0 and purchase_date:
-            add_asset_purchase(user_id, asset_id, quantity, purchase_price, purchase_date)
+        if purchase_fields:
+            add_asset_purchase(user_id, asset_id, *purchase_fields)
 
         return redirect(url_for("portfolio_purchases", asset_id=asset_id))
 
@@ -891,17 +851,10 @@ def portfolio_purchases(asset_id):
 def portfolio_purchase_update(purchase_id):
     user_id = session["user_id"]
     asset_id = int(request.form.get("asset_id"))
+    purchase_fields = parse_purchase_form(request.form)
 
-    try:
-        quantity = float(request.form.get("quantity") or 0)
-        purchase_price = float(request.form.get("purchase_price") or -1)
-    except ValueError:
-        quantity, purchase_price = 0, -1
-
-    purchase_date = parse_purchase_date(request.form.get("purchase_date"))
-
-    if quantity > 0 and quantity.is_integer() and purchase_price >= 0 and purchase_date:
-        update_asset_purchase(user_id, purchase_id, quantity, purchase_price, purchase_date)
+    if purchase_fields:
+        update_asset_purchase(user_id, purchase_id, *purchase_fields)
 
     return redirect(url_for("portfolio_purchases", asset_id=asset_id))
 
@@ -967,7 +920,7 @@ def charts():
     for index, chart_config in enumerate(chart_configs):
         asset_id = chart_config["asset_id"]
         latest_price_date = get_latest_price_date(asset_id)
-        start_date, end_date = get_chart_date_range(
+        start_date, end_date = get_date_range(
             chart_config["range"],
             latest_price_date,
             chart_config["start_date"],
@@ -1019,22 +972,8 @@ def charts():
         template_name,
         chart_panels=chart_panels,
         can_add_chart=len(selected_asset_ids) < len(assets),
-        chart_ranges=[
-            ("1d", "1 Day"),
-            ("1w", "1 Week"),
-            ("1m", "1 Month"),
-            ("ytd", "YTD"),
-            ("1y", "1 Year"),
-            ("all", "All"),
-            ("custom", "Custom"),
-        ],
-        chart_intervals=[
-            ("recorded", "Each record"),
-            ("hourly", "Hourly Avg"),
-            ("daily", "Daily Avg"),
-            ("weekly", "Weekly Avg"),
-            ("monthly", "Monthly Avg"),
-        ],
+        chart_ranges=CHART_RANGES,
+        chart_intervals=CHART_INTERVALS,
     )
 
 

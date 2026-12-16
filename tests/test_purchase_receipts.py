@@ -14,14 +14,16 @@ sys.path.insert(0, str(FLASK_APP_DIRECTORY))
 os.environ.setdefault("SECRET_KEY", "test-secret-key")
 os.environ.setdefault("APP_ENV", "test")
 
-import api as api_module
 import app as application
 import receipts as receipts_module
 
 
+RECEIPT_URL = "/portfolio/purchases/1/receipt"
+
+
 class PurchaseReceiptTests(unittest.TestCase):
     def setUp(self):
-        application.app.config.update(TESTING=True)
+        application.app.config.update(TESTING=True, SECRET_KEY="test-secret-key")
         self.client = application.app.test_client()
         self.user = {
             "id": 7,
@@ -31,118 +33,105 @@ class PurchaseReceiptTests(unittest.TestCase):
             "active_session_token": "receipt-token",
             "active_session_expires_at": datetime.now() + timedelta(minutes=5),
         }
-        self.headers = {"Authorization": "Bearer receipt-token"}
+
+        with self.client.session_transaction() as session:
+            session["user_id"] = self.user["id"]
+            session["session_token"] = "receipt-token"
 
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.uploads_dir = Path(self.tmp_dir.name)
-        self._uploads_patches = (
-            patch.object(api_module, "UPLOADS_DIR", self.uploads_dir),
+        self._patches = (
+            patch.object(application, "UPLOADS_DIR", self.uploads_dir),
             patch.object(receipts_module, "UPLOADS_DIR", self.uploads_dir),
+            patch.object(application, "get_user_by_id", return_value=self.user),
+            patch.object(application, "update_user_session"),
         )
-        for uploads_patch in self._uploads_patches:
-            uploads_patch.start()
+        for active_patch in self._patches:
+            active_patch.start()
 
     def tearDown(self):
-        for uploads_patch in self._uploads_patches:
-            uploads_patch.stop()
+        for active_patch in self._patches:
+            active_patch.stop()
         self.tmp_dir.cleanup()
 
-    def auth_patches(self):
-        return (
-            patch.object(api_module, "get_user_by_session_token", return_value=self.user),
-            patch.object(api_module, "update_user_session"),
+    def purchase(self, receipt_filename=None):
+        return patch.object(
+            application,
+            "get_asset_purchase",
+            return_value={"id": 1, "asset_id": 3, "receipt_filename": receipt_filename},
+        )
+
+    def upload(self, content, filename):
+        return self.client.post(
+            RECEIPT_URL,
+            data={"asset_id": "3", "receipt": (io.BytesIO(content), filename)},
         )
 
     def test_upload_then_fetch_then_delete_round_trips_the_file(self):
-        auth_user, refresh = self.auth_patches()
         fake_image = b"\xff\xd8\xff fake jpeg bytes"
 
-        with auth_user, refresh, \
-                patch.object(api_module, "get_asset_purchase", return_value={"id": 1, "asset_id": 3, "receipt_filename": None}), \
-                patch.object(api_module, "set_asset_purchase_receipt", return_value=True):
-            upload_response = self.client.post(
-                "/api/v1/portfolio/purchases/1/receipt",
-                headers=self.headers,
-                data={"receipt": (io.BytesIO(fake_image), "receipt.jpg")},
-            )
+        with self.purchase(), \
+                patch.object(application, "set_asset_purchase_receipt", return_value=True) as set_receipt:
+            upload_response = self.upload(fake_image, "receipt.jpg")
 
-        self.assertEqual(upload_response.status_code, 201)
-        self.assertTrue(upload_response.get_json()["has_receipt"])
-
+        self.assertEqual(upload_response.status_code, 302)
+        self.assertTrue(upload_response.location.endswith("/portfolio/holdings/3"))
         saved_files = list(self.uploads_dir.iterdir())
         self.assertEqual(len(saved_files), 1)
         self.assertTrue(saved_files[0].name.startswith("1-"))
         self.assertEqual(saved_files[0].read_bytes(), fake_image)
         saved_filename = saved_files[0].name
+        set_receipt.assert_called_once_with(self.user["id"], 1, saved_filename)
 
-        with auth_user, refresh, \
-                patch.object(api_module, "get_asset_purchase", return_value={"id": 1, "asset_id": 3, "receipt_filename": saved_filename}):
-            fetch_response = self.client.get("/api/v1/portfolio/purchases/1/receipt", headers=self.headers)
+        with self.purchase(saved_filename):
+            fetch_response = self.client.get(RECEIPT_URL)
 
         self.assertEqual(fetch_response.status_code, 200)
         self.assertEqual(fetch_response.data, fake_image)
         fetch_response.close()
 
-        with auth_user, refresh, \
-                patch.object(api_module, "get_asset_purchase", return_value={"id": 1, "asset_id": 3, "receipt_filename": saved_filename}), \
-                patch.object(api_module, "clear_asset_purchase_receipt", return_value=True):
-            delete_response = self.client.delete("/api/v1/portfolio/purchases/1/receipt", headers=self.headers)
+        with self.purchase(saved_filename), \
+                patch.object(application, "clear_asset_purchase_receipt", return_value=True):
+            delete_response = self.client.post(f"{RECEIPT_URL}/delete", data={"asset_id": "3"})
 
-        self.assertEqual(delete_response.status_code, 204)
+        self.assertEqual(delete_response.status_code, 302)
         self.assertEqual(list(self.uploads_dir.iterdir()), [])
 
     def test_upload_rejects_disallowed_extension(self):
-        auth_user, refresh = self.auth_patches()
+        with self.purchase(), \
+                patch.object(application, "set_asset_purchase_receipt") as set_receipt:
+            response = self.upload(b"not an image", "receipt.txt")
 
-        with auth_user, refresh, \
-                patch.object(api_module, "get_asset_purchase", return_value={"id": 1, "asset_id": 3, "receipt_filename": None}):
-            response = self.client.post(
-                "/api/v1/portfolio/purchases/1/receipt",
-                headers=self.headers,
-                data={"receipt": (io.BytesIO(b"not an image"), "receipt.txt")},
-            )
-
-        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.status_code, 302)
         self.assertEqual(list(self.uploads_dir.iterdir()), [])
+        set_receipt.assert_not_called()
 
-    def test_upload_404s_when_purchase_not_owned(self):
-        auth_user, refresh = self.auth_patches()
+    def test_upload_is_ignored_when_purchase_not_owned(self):
+        with patch.object(application, "get_asset_purchase", return_value=None), \
+                patch.object(application, "set_asset_purchase_receipt") as set_receipt:
+            response = self.upload(b"bytes", "receipt.jpg")
 
-        with auth_user, refresh, \
-                patch.object(api_module, "get_asset_purchase", return_value=None):
-            response = self.client.post(
-                "/api/v1/portfolio/purchases/1/receipt",
-                headers=self.headers,
-                data={"receipt": (io.BytesIO(b"bytes"), "receipt.jpg")},
-            )
-
-        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.location.endswith("/portfolio"))
         self.assertEqual(list(self.uploads_dir.iterdir()), [])
+        set_receipt.assert_not_called()
 
-    def test_fetch_receipt_404s_when_none_uploaded(self):
-        auth_user, refresh = self.auth_patches()
+    def test_fetch_receipt_redirects_when_none_uploaded(self):
+        with self.purchase():
+            response = self.client.get(RECEIPT_URL)
 
-        with auth_user, refresh, \
-                patch.object(api_module, "get_asset_purchase", return_value={"id": 1, "asset_id": 3, "receipt_filename": None}):
-            response = self.client.get("/api/v1/portfolio/purchases/1/receipt", headers=self.headers)
-
-        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.location.endswith("/portfolio"))
 
     def test_upload_replaces_the_previous_file(self):
-        auth_user, refresh = self.auth_patches()
         old_file = self.uploads_dir / "1-old.jpg"
         old_file.write_bytes(b"old bytes")
 
-        with auth_user, refresh, \
-                patch.object(api_module, "get_asset_purchase", return_value={"id": 1, "asset_id": 3, "receipt_filename": "1-old.jpg"}), \
-                patch.object(api_module, "set_asset_purchase_receipt", return_value=True):
-            response = self.client.post(
-                "/api/v1/portfolio/purchases/1/receipt",
-                headers=self.headers,
-                data={"receipt": (io.BytesIO(b"new bytes"), "receipt.png")},
-            )
+        with self.purchase("1-old.jpg"), \
+                patch.object(application, "set_asset_purchase_receipt", return_value=True):
+            response = self.upload(b"new bytes", "receipt.png")
 
-        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.status_code, 302)
         remaining_files = list(self.uploads_dir.iterdir())
         self.assertEqual(len(remaining_files), 1)
         self.assertFalse(old_file.exists())

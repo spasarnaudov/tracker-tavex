@@ -23,7 +23,7 @@
             <div class="header-actions">
                 <nav class="site-nav">
                     {% if current_user.role == 'admin' %}
-                        <a class="{% if request.path.startswith('/admin/users') or request.path == '/users' %}active{% endif %}" href="{{ url_for('users') }}">Users</a>
+                        <a class="{% if request.path.startswith('/admin/users') %}active{% endif %}" href="{{ url_for('users') }}">Users</a>
                         <a class="{% if request.path.startswith('/admin/logs') %}active{% endif %}" href="{{ url_for('logs') }}">Logs</a>
                     {% endif %}
                     {% if current_user.username|lower != role_manager_username %}
@@ -227,7 +227,6 @@
             }
 
             const openButtons = document.querySelectorAll("[data-open-password-dialog]");
-            const closeButtons = document.querySelectorAll("[data-close-password-dialog]");
             const currentUrl = new URL(window.location.href);
             const shouldOpenDialog = currentUrl.searchParams.get("password_dialog") === "1";
 
@@ -252,7 +251,7 @@
                 input.required = true;
 
                 if (name !== "current_password") {
-                    input.minLength = 4;
+                    input.minLength = 8;
                 }
 
                 label.append(input);
@@ -282,7 +281,6 @@
                 closeButton.className = "dialog-close-button";
                 closeButton.type = "button";
                 closeButton.setAttribute("aria-label", "Close password dialog");
-                closeButton.dataset.closePasswordDialog = "";
                 closeButton.innerHTML = "&times;";
 
                 header.append(title, closeButton);
@@ -337,12 +335,6 @@
 
                     buildPasswordDialogContent();
                     dialog.showModal();
-                });
-            });
-
-            closeButtons.forEach((button) => {
-                button.addEventListener("click", () => {
-                    dialog.close();
                 });
             });
 

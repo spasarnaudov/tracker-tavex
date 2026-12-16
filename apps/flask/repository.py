@@ -4,74 +4,35 @@ from config import ROLE_MANAGER_USERNAME
 from db import get_connection
 
 
+USER_COLUMNS = """
+    id,
+    username,
+    role,
+    is_deleted,
+    active_session_token,
+    active_session_expires_at
+"""
+
+
+def _get_user(where_clause, value, with_password=False):
+    columns = f"password_hash, {USER_COLUMNS}" if with_password else USER_COLUMNS
+
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(f"SELECT {columns} FROM users WHERE {where_clause};", (value,))
+            return cur.fetchone()
+
+
 def get_user_by_id(user_id):
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("""
-                SELECT
-                    id,
-                    username,
-                    role,
-                    is_deleted,
-                    active_session_token,
-                    active_session_expires_at
-                FROM users
-                WHERE id = %s;
-            """, (user_id,))
-            return cur.fetchone()
-
-
-def get_user_by_session_token(session_token):
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("""
-                SELECT
-                    id,
-                    username,
-                    role,
-                    is_deleted,
-                    active_session_token,
-                    active_session_expires_at
-                FROM users
-                WHERE active_session_token = %s;
-            """, (session_token,))
-            return cur.fetchone()
+    return _get_user("id = %s", user_id)
 
 
 def get_user_with_password_by_id(user_id):
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("""
-                SELECT
-                    id,
-                    username,
-                    password_hash,
-                    role,
-                    is_deleted,
-                    active_session_token,
-                    active_session_expires_at
-                FROM users
-                WHERE id = %s;
-            """, (user_id,))
-            return cur.fetchone()
+    return _get_user("id = %s", user_id, with_password=True)
 
 
 def get_user_by_username(username):
-    with get_connection() as conn:
-        with conn.cursor(row_factory=dict_row) as cur:
-            cur.execute("""
-                SELECT
-                    id,
-                    username,
-                    password_hash,
-                    role,
-                    is_deleted,
-                    active_session_token,
-                    active_session_expires_at
-                FROM users
-                WHERE LOWER(username) = LOWER(%s);
-            """, (username,))
-            return cur.fetchone()
+    return _get_user("LOWER(username) = LOWER(%s)", username, with_password=True)
 
 
 def save_user(username, password_hash):
@@ -158,23 +119,15 @@ def record_user_login(user_id):
 def clear_user_session(user_id, session_token=None):
     with get_connection() as conn:
         with conn.cursor() as cur:
-            if session_token:
-                cur.execute("""
-                    UPDATE users
-                    SET
-                        active_session_token = NULL,
-                        active_session_expires_at = NULL
-                    WHERE id = %s
-                        AND active_session_token = %s;
-                """, (user_id, session_token))
-            else:
-                cur.execute("""
-                    UPDATE users
-                    SET
-                        active_session_token = NULL,
-                        active_session_expires_at = NULL
-                    WHERE id = %s;
-                """, (user_id,))
+            # Without a token, clear any session; with one, clear only that session.
+            cur.execute("""
+                UPDATE users
+                SET
+                    active_session_token = NULL,
+                    active_session_expires_at = NULL
+                WHERE id = %s
+                    AND (%s::text IS NULL OR active_session_token = %s);
+            """, (user_id, session_token or None, session_token or None))
 
         conn.commit()
 
