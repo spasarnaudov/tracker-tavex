@@ -2,11 +2,10 @@ import sys
 import re
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 
+from config import PROJECT_ROOT
 from repository import import_assets_from_products, import_asset_prices_by_name
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_PATH = PROJECT_ROOT / "scripts"
 
 if str(SCRIPTS_PATH) not in sys.path:

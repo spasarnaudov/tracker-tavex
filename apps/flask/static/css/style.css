@@ -670,37 +670,6 @@ h2 {
     text-decoration: underline;
 }
 
-.secondary-inline-button {
-    border: 1px solid #bcccdc;
-    border-radius: 8px;
-    background: #ffffff;
-    color: #0b5cad;
-    cursor: pointer;
-    font: inherit;
-    font-weight: 700;
-    padding: 6px 10px;
-}
-
-.secondary-inline-button:hover {
-    background: #e6f0fa;
-    border-color: #0b5cad;
-}
-
-.inline-price-picker {
-    display: flex;
-    gap: 6px;
-    min-width: 180px;
-}
-
-.inline-price-picker select {
-    border: 1px solid #bcccdc;
-    border-radius: 8px;
-    color: #1f2933;
-    font: inherit;
-    min-width: 95px;
-    padding: 6px 8px;
-}
-
 .remove-row-button {
     border: 1px solid #d92d20;
     border-radius: 999px;

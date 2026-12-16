@@ -172,8 +172,7 @@ Receipt photos attached to purchase lots are stored on disk under
 filename), not in the database or in `apps/flask/static/` — the latter is
 served without login, which would make receipts publicly guessable. They're
 served only through an authenticated, ownership-checked route
-(`GET /portfolio/purchases/<id>/receipt` on the web app,
-`GET /api/v1/portfolio/purchases/<id>/receipt` on the REST API).
+(`GET /portfolio/purchases/<id>/receipt`).
 
 `uploads/` is a runtime directory like `backups/`/`logs/`/`runtime/` — it is
 not committed to git and is not covered by the database backup script.

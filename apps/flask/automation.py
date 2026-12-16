@@ -1,7 +1,5 @@
-from pathlib import Path
+from config import RUNTIME_DIR
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RUNTIME_DIR = PROJECT_ROOT / "runtime"
 AUTO_TAVEX_IMPORT_FLAG = RUNTIME_DIR / "auto_tavex_import.enabled"
 
 

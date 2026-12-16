@@ -3,14 +3,8 @@
 set -Eeuo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV_FILE="$PROJECT_DIR/.env"
-
-if [[ -f "$ENV_FILE" ]]; then
-    set -a
-    # shellcheck disable=SC1090
-    source "$ENV_FILE"
-    set +a
-fi
+# shellcheck disable=SC1091
+source "$PROJECT_DIR/scripts/lib/load_env.sh"
 
 ENV_BACKUP_DIR="${ENV_BACKUP_DIR:-$PROJECT_DIR/backups/env}"
 RETENTION_DAYS="${ENV_BACKUP_RETENTION_DAYS:-${BACKUP_RETENTION_DAYS:-30}}"

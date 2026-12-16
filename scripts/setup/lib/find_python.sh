@@ -8,7 +8,7 @@
 # only fail later, confusingly, during `pip install`. So check the version,
 # not just presence.
 #
-# Usage: source "$PROJECT_DIR/scripts/lib/find_python.sh"; find_suitable_python
+# Usage: source "$PROJECT_DIR/scripts/setup/lib/find_python.sh"; find_suitable_python
 # Echoes the interpreter's path and returns 0, or returns 1 with nothing
 # echoed if none was found.
 
